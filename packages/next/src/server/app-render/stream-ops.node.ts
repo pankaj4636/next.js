@@ -562,11 +562,26 @@ export function renderToNodeFlightStream(
 
   // React writes long rows as strings and its Node reader parses them as
   // written. A byte-mode stream would encode them, so this one is object mode.
+  let endsWithEmptyBinaryRow = false
   const pt = new Transform({
     objectMode: true,
     transform(chunk: string | Uint8Array, _encoding, callback) {
+      if (typeof chunk !== 'string') {
+        endsWithEmptyBinaryRow = endsWithEmptyBinaryRowHeader(chunk)
+        callback(null, chunk)
+        return
+      }
       // TODO: We can remove this if React starts escaping lone surrogates.
-      callback(null, typeof chunk === 'string' ? chunk.toWellFormed() : chunk)
+      const text = chunk.toWellFormed()
+      if (endsWithEmptyBinaryRow) {
+        // React's reader can't parse a string right after the header of an
+        // empty binary row, so send this one as bytes.
+        // TODO: Remove this once React's reader completes empty binary rows.
+        endsWithEmptyBinaryRow = false
+        callback(null, Buffer.from(text))
+        return
+      }
+      callback(null, text)
     },
   })
   const pipeable = ComponentMod.renderToPipeableStream!(
@@ -598,6 +613,35 @@ export function renderToNodeFlightStream(
   }
 
   return pt
+}
+
+// Tags of the Flight rows that carry binary data (a typed array, an ArrayBuffer
+// or a DataView). Text rows ("T") are parsed fine from a string.
+const BINARY_ROW_TAGS = new Set(
+  ['A', 'O', 'o', 'U', 'S', 's', 'L', 'l', 'G', 'g', 'M', 'm', 'V'].map((tag) =>
+    tag.charCodeAt(0)
+  )
+)
+
+/**
+ * Whether a Flight chunk ends with the header of a binary row of zero bytes,
+ * for example `1:A0,` for an empty `Uint8Array`. React writes such a header,
+ * then no payload, and may then write the next long row as a string. React's
+ * Node reader is then still waiting for the empty payload when that string
+ * arrives, and throws "Binary RSC chunks cannot be encoded as strings".
+ *
+ * The check may match binary data that happens to end the same way. That only
+ * means the next string is sent as bytes, which React parses just as well.
+ */
+function endsWithEmptyBinaryRowHeader(chunk: Uint8Array): boolean {
+  const length = chunk.byteLength
+  return (
+    length >= 5 &&
+    chunk[length - 1] === 0x2c /* , */ &&
+    chunk[length - 2] === 0x30 /* 0 */ &&
+    BINARY_ROW_TAGS.has(chunk[length - 3]) &&
+    chunk[length - 4] === 0x3a /* : */
+  )
 }
 
 export { renderToWebFizzStream } from './stream-ops.web'
